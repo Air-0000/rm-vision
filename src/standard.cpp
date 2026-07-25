@@ -10,17 +10,12 @@
  *   2. cboard.imu_at(t - 1ms)         → 获取对齐的云台姿态
  *   3. cboard.mode                    → 获取当前工作模式
  *   4. solver.set_R_gimbal2world(q)   → 更新旋转矩阵
- *   5. detector.detect(img)           → YOLO 检测
+ *   5. detector.detect(img)           → YOLO 检测（TensorRT 后端）
  *   6. tracker.track(armors, t)       → EKF 跟踪
  *   7. aimer.aim(targets, t, bs)      → 瞄准决策
  *   8. cboard.send(command)           → CAN 下发
  *
- * 对比：
- *   - standard.cpp：单线程，检测和决策串行执行，代码简单
- *   - mt_standard.cpp：多线程，检测和决策流水线并行，帧率更高
- *
- * @note 使用单线程版本时需要注意检测延迟对整体帧率的影响。
- *       如果 YOLO 推理时间较长（>15ms），建议使用 mt_standard.cpp。
+ * @note 使用 TensorRT 引擎（yolo_name: yolo11_trt）以获得最佳性能。
  */
 
 #include <fmt/core.h>
@@ -68,7 +63,7 @@ int main(int argc, char * argv[])
   io::CBoard cboard(config_path);   // C 板通信（CAN 总线）
   io::Camera camera(config_path);   // 海康/大恒工业相机
 
-  auto_aim::YOLO detector(config_path, false);  // YOLO 检测器
+  auto_aim::YOLO detector(config_path, false);  // YOLO 检测器（TensorRT 后端）
   auto_aim::Solver solver(config_path);         // PnP 解算器
   auto_aim::Tracker tracker(config_path, solver);  // EKF 跟踪器
   auto_aim::Aimer aimer(config_path);           // 瞄准决策器

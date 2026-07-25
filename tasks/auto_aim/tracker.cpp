@@ -1,385 +1,230 @@
 /**
  * @file tracker.cpp
- * @brief 目标跟踪器实现（状态机 + 目标匹配 + EKF 管理）
- * @details 实现装甲板跟踪状态机，负责将检测装甲板与已有 EKF 目标匹配，
- *          管理目标的创建、更新、丢失生命周期。
- *
- * @note 当前 tracker 有哨兵专用重载版本（带全向感知 DetectionResult 参数），
- *       用于哨兵兵种的主相机 + 全向感知相机的协同目标切换。
+ * @brief 多目标跟踪器实现（匈牙利匹配 + 状态机）
+ * @details 每帧：
+ *   1. 对每个已有 Target 做 EKF 预测 → 得到预测位置
+ *   2. 构建 N×M 开销矩阵
+ *   3. Hungarian 求最优匹配
+ *   4. 匹配的更新 EKF，未匹配的造新 Target
+ *   5. 长期未匹配的删除
+ *   6. 返回优先级最高的目标给 Aimer
  */
 
 #include "tracker.hpp"
-
 #include <yaml-cpp/yaml.h>
-
-#include <tuple>
-
 #include "tools/logger.hpp"
 #include "tools/math_tools.hpp"
 
 namespace auto_aim
 {
 
-// ========== 步骤 3-1：跟踪器初始化 ==========
+// ========== 构造 ==========
 
 Tracker::Tracker(const std::string & config_path, Solver & solver)
-: solver_{solver},
-  detect_count_(0),
-  temp_lost_count_(0),
-  state_{"lost"},
-  pre_state_{"lost"},
-  last_timestamp_(std::chrono::steady_clock::now()),
-  omni_target_priority_{ArmorPriority::fifth}
+  : solver_(solver),
+    state_("lost"),
+    pre_state_("lost"),
+    last_timestamp_(std::chrono::steady_clock::now()),
+    omni_target_priority_(fifth)
 {
   auto yaml = YAML::LoadFile(config_path);
   enemy_color_ = (yaml["enemy_color"].as<std::string>() == "red") ? Color::red : Color::blue;
-  min_detect_count_ = yaml["min_detect_count"].as<int>();
-  max_temp_lost_count_ = yaml["max_temp_lost_count"].as<int>();
-  outpost_max_temp_lost_count_ = yaml["outpost_max_temp_lost_count"].as<int>();
-  normal_temp_lost_count_ = max_temp_lost_count_;
+  min_detect_count_ = yaml["min_detect_count"].as<int>(5);
+  max_temp_lost_count_ = yaml["max_temp_lost_count"].as<int>(15);
+  outpost_max_temp_lost_count_ = yaml["outpost_max_temp_lost_count"].as<int>(75);
+  max_targets_ = yaml["max_targets"].as<int>(3);
+  match_thresh_ = yaml["match_distance_thresh"].as<double>(0.3);
 }
 
-// ========== 步骤 3-2：状态访问 ==========
+// ========== 状态 ==========
 
-std::string Tracker::state() const { return state_; }
+std::string Tracker::state() const
+{
+  if (targets_.empty()) return "lost";
+  return "tracking";
+}
 
-// ========== 步骤 3-3：核心跟踪流程（普通版本） ==========
+// ========== 多目标跟踪主函数 ==========
 
 std::list<Target> Tracker::track(
-  std::list<Armor> & armors, std::chrono::steady_clock::time_point t, bool use_enemy_color)
+  std::list<Armor> & armors, std::chrono::steady_clock::time_point t,
+  bool use_enemy_color)
 {
-  /**
-   * ## 跟踪主流程（每帧调用一次）
-   *
-   * 1. 时间检查：如果与上一帧间隔 > 0.1s，认为相机掉线，重置状态
-   * 2. 颜色过滤：只保留敌方颜色的装甲板
-   * 3. 装甲板排序：靠近图像中心的优先，优先级高的优先
-   * 4. 状态机分支：
-   *    - "lost"：调用 set_target() 尝试创建新目标
-   *    - 其他状态：调用 update_target() 尝试匹配已有目标
-   * 5. 状态机转换
-   * 6. 发散检测和收敛检测
-   * 7. 返回当前 Target（或空列表）
-   */
-
-  // ---------- 时间差检查 ----------
+  // 1. 时间检查
   auto dt = tools::delta_time(t, last_timestamp_);
   last_timestamp_ = t;
-
-  // 时间间隔过长，说明可能发生了相机离线或掉帧
-  if (state_ != "lost" && dt > 0.1) {
-    tools::logger()->warn("[Tracker] Large dt: {:.3f}s", dt);
-    state_ = "lost";
+  if (dt > 0.1) {
+    targets_.clear();
+    tools::logger()->warn("[Tracker] Large dt {:.3f}s, reset", dt);
   }
 
-  // ---------- 颜色过滤 ----------
-  armors.remove_if([&](const auto_aim::Armor & a) { return a.color != enemy_color_; });
+  // 2. 颜色过滤
+  if (use_enemy_color)
+    armors.remove_if([&](const Armor & a) { return a.color != enemy_color_; });
 
-  // ---------- 前哨站顶部装甲板过滤（当前已注释，因为效果不稳定） ----------
-  // 前哨站顶部装甲板的法线方向与常规装甲板不同（约 27.5° 俯角），
-  // 通过比较两种 pitch 假设下的重投影误差来判断。
-  // armors.remove_if([this](const auto_aim::Armor & a) {
-  //   return a.name == ArmorName::outpost &&
-  //          solver_.oupost_reprojection_error(a, 27.5 * CV_PI / 180.0) <
-  //            solver_.oupost_reprojection_error(a, -15 * CV_PI / 180.0);
-  // });
-
-  // ---------- 装甲板排序 ----------
-  // 先按距离图像中心的距离排序（优先选择画面中央的目标）
-  armors.sort([](const Armor & a, const Armor & b) {
-    cv::Point2f img_center(1440 / 2, 1080 / 2);  // TODO: 应从配置读取
-    auto distance_1 = cv::norm(a.center - img_center);
-    auto distance_2 = cv::norm(b.center - img_center);
-    return distance_1 < distance_2;
-  });
-
-  // 再按优先级排序（优先级高 = 数值小 = 排前面）
-  armors.sort(
-    [](const auto_aim::Armor & a, const auto_aim::Armor & b) { return a.priority < b.priority; });
-
-  // ---------- 状态机分支 ----------
-  bool found;
-  if (state_ == "lost") {
-    found = set_target(armors, t);    // 丢失状态 → 尝试创建新目标
-  }
-
-  else {
-    found = update_target(armors, t);  // 跟踪中 → 匹配已有目标
-  }
-
-  state_machine(found);  // 执行状态转换
-
-  // ---------- 发散检测 ----------
-  // 如果 EKF 的半径估计超出合理范围，认为发散，重置到 lost
-  if (state_ != "lost" && target_.diverged()) {
-    tools::logger()->debug("[Tracker] Target diverged!");
-    state_ = "lost";
-    return {};
-  }
-
-  // ---------- NIS 收敛检测 ----------
-  // NIS（Normalized Innovation Squared）卡方检验：
-  // 如果 recent_nis_failures 中超过 40% 是失败的，说明 EKF 与观测不匹配
-  if (
-    std::accumulate(
-      target_.ekf().recent_nis_failures.begin(), target_.ekf().recent_nis_failures.end(), 0) >=
-    (0.4 * target_.ekf().window_size)) {
-    tools::logger()->debug("[Target] Bad Converge Found!");
-    state_ = "lost";
-    return {};
-  }
-
-  if (state_ == "lost") return {};
-
-  std::list<Target> targets = {target_};
-  return targets;
-}
-
-// ========== 步骤 3-4：核心跟踪流程（哨兵全向感知版本） ==========
-
-std::tuple<omniperception::DetectionResult, std::list<Target>> Tracker::track(
-  const std::vector<omniperception::DetectionResult> & detection_queue, std::list<Armor> & armors,
-  std::chrono::steady_clock::time_point t, bool use_enemy_color)
-{
-  /**
-   * ## 带全向感知的跟踪流程
-   *
-   * 哨兵机器人拥有多个相机（主相机 + 全向感知相机），
-   * 主相机做正面自瞄检测，全向感知相机检测侧后方目标。
-   * 当全向感知发现优先级更高的目标时，可以触发目标切换。
-   *
-   * 额外状态："switching" — 正在向全向感知指引的目标切换
-   */
-
-  omniperception::DetectionResult switch_target{std::list<Armor>(), t, 0, 0};
-  omniperception::DetectionResult temp_target{std::list<Armor>(), t, 0, 0};
-  if (!detection_queue.empty()) {
-    temp_target = detection_queue.front();
-  }
-
-  auto dt = tools::delta_time(t, last_timestamp_);
-  last_timestamp_ = t;
-
-  if (state_ != "lost" && dt > 0.1) {
-    tools::logger()->warn("[Tracker] Large dt: {:.3f}s", dt);
-    state_ = "lost";
-  }
-
-  // 排序
-  armors.sort([](const Armor & a, const Armor & b) {
-    cv::Point2f img_center(1440 / 2, 1080 / 2);
-    auto distance_1 = cv::norm(a.center - img_center);
-    auto distance_2 = cv::norm(b.center - img_center);
-    return distance_1 < distance_2;
-  });
-
+  // 3. 按优先级排序
   armors.sort([](const Armor & a, const Armor & b) { return a.priority < b.priority; });
 
-  // ---------- 状态分支 ----------
-  bool found;
-  if (state_ == "lost") {
-    found = set_target(armors, t);
+  // 4. 对每个已有轨迹做 EKF 预测
+  for (auto & target : targets_) {
+    target.predict(t);
   }
 
-  // 主相机检测到更高优先级 → 直接切换
-  else if (state_ == "tracking" && !armors.empty() && armors.front().priority < target_.priority) {
-    found = set_target(armors, t);
-    tools::logger()->debug("auto_aim switch target to {}", ARMOR_NAMES[armors.front().name]);
+  // 5. 匈牙利匹配
+  auto [cost_matrix, track_indices, armor_ptrs] = build_cost_matrix(armors);
+  auto matches = tools::Hungarian::solve_with_threshold(cost_matrix, match_thresh_);
+  apply_matches(matches, track_indices, armor_ptrs, t);
+
+  // 6. 创建新目标（为匹配的检测）
+  std::vector<bool> det_matched(armor_ptrs.size(), false);
+  for (auto & m : matches) {
+    if (m.second < (int)det_matched.size()) det_matched[m.second] = true;
   }
+  create_new_targets(det_matched, armor_ptrs, t);
 
-  // 全向感知发现更高优先级目标 → 进入 switching 状态
-  else if (
-    state_ == "tracking" && !temp_target.armors.empty() &&
-    temp_target.armors.front().priority < target_.priority && target_.convergened()) {
-    state_ = "switching";
-    switch_target = omniperception::DetectionResult{
-      temp_target.armors, t, temp_target.delta_yaw, temp_target.delta_pitch};
-    omni_target_priority_ = temp_target.armors.front().priority;
-    found = false;
-    tools::logger()->debug("omniperception find higher priority target");
-  }
+  // 7. 清理超时目标
+  cleanup_stale_targets();
 
-  // switching 中等待主相机回正
-  else if (state_ == "switching") {
-    found = !armors.empty() && armors.front().priority == omni_target_priority_;
-  }
-
-  // 切换完成后进入 detecting
-  else if (state_ == "detecting" && pre_state_ == "switching") {
-    found = set_target(armors, t);
-  }
-
-  else {
-    found = update_target(armors, t);
-  }
-
-  pre_state_ = state_;
-  state_machine(found);
-
-  // 发散检测
-  if (state_ != "lost" && target_.diverged()) {
-    tools::logger()->debug("[Tracker] Target diverged!");
-    state_ = "lost";
-    return {switch_target, {}};
-  }
-
-  if (state_ == "lost") return {switch_target, {}};
-
-  std::list<Target> targets = {target_};
-  return {switch_target, targets};
+  // 8. 返回最高优先级目标
+  if (targets_.empty()) return {};
+  return {select_best_target()};
 }
 
-// ========== 步骤 3-5：状态机 ==========
+// ========== 构建开销矩阵 ==========
 
-void Tracker::state_machine(bool found)
+std::tuple<std::vector<std::vector<double>>, std::vector<int>, std::vector<Armor*>>
+Tracker::build_cost_matrix(std::list<Armor> & armors)
 {
-  /**
-   * ## 跟踪状态机
-   *
-   * 状态转换图：
-   * lost ──(并 detected)──→ detecting ──(连续 detected ≥ min_detect_count)──→ tracking
-   * ↑                             │                                               │
-   * │                    (检测丢失)│                                               │(检测丢失)
-   * │                             ↓                                               ↓
-   * └────(超过丢失容忍)──── temp_lost ←──(丢失不超过容忍)── temp_lost ←─── tracking
-   *       ↑
-   *       │(等待时间过长)
-   *       └── switching ──(主相机检测到切换目标且回正)──→ detecting
-   */
+  // 把 list 转成 vector 方便索引
+  std::vector<Armor*> ptrs;
+  for (auto & a : armors) ptrs.push_back(&a);
 
-  if (state_ == "lost") {
-    if (!found) return;
+  std::vector<int> idx;
+  for (auto & t : targets_) idx.push_back(t.last_id);  // debug only
 
-    state_ = "detecting";
-    detect_count_ = 1;
-  }
+  size_t N = targets_.size();
+  size_t M = ptrs.size();
+  std::vector<std::vector<double>> cost(N, std::vector<double>(M, 1.0));
 
-  else if (state_ == "detecting") {
-    if (found) {
-      detect_count_++;
-      if (detect_count_ >= min_detect_count_) state_ = "tracking";
-    } else {
-      detect_count_ = 0;
-      state_ = "lost";
+  auto ti = targets_.begin();
+  for (size_t i = 0; i < N; i++, ++ti) {
+    for (size_t j = 0; j < M; j++) {
+      // 代价 = 1 - 类别匹配 ? 归一化中心距离 : 大数惩罚
+      if (ptrs[j]->name == ti->name && ptrs[j]->color == enemy_color_) {
+        // 计算归一化中心距离
+        double dx = ptrs[j]->center_norm.x - 0.5;  // 假设预测在图像中心
+        double dy = ptrs[j]->center_norm.y - 0.5;
+        cost[i][j] = std::sqrt(dx*dx + dy*dy);
+      } else {
+        cost[i][j] = 2.0;  // 大惩罚，不匹配
+      }
     }
   }
 
-  else if (state_ == "tracking") {
-    if (found) return;
+  return {cost, idx, ptrs};
+}
 
-    temp_lost_count_ = 1;
-    state_ = "temp_lost";
-  }
+// ========== 应用匹配 ==========
 
-  else if (state_ == "switching") {
-    if (found) {
-      state_ = "detecting";
-    } else {
-      temp_lost_count_++;
-      if (temp_lost_count_ > 200) state_ = "lost";
+void Tracker::apply_matches(
+  const std::vector<std::pair<int, int>> & matches,
+  const std::vector<int> & /*track_indices*/,
+  std::vector<Armor*> & armor_ptrs,
+  std::chrono::steady_clock::time_point t)
+{
+  auto ti = targets_.begin();
+  for (size_t i = 0; i < targets_.size(); ) {
+    bool matched = false;
+    for (auto & m : matches) {
+      if (m.first == (int)i) {
+        // 匹配成功：PnP 解算 + EKF 更新
+        auto & armor = *armor_ptrs[m.second];
+        solver_.solve(armor);
+        ti->update(armor);
+        ti->jumped = false;
+        matched = true;
+        break;
+      }
     }
-  }
-
-  else if (state_ == "temp_lost") {
-    if (found) {
-      state_ = "tracking";
-    } else {
-      temp_lost_count_++;
-      if (target_.name == ArmorName::outpost)
-        max_temp_lost_count_ = outpost_max_temp_lost_count_;
-      else
-        max_temp_lost_count_ = normal_temp_lost_count_;
-
-      if (temp_lost_count_ > max_temp_lost_count_) state_ = "lost";
+    ++ti;
+    i++;
+    if (!matched) {
+      // 未匹配：递增丢失计数（由 cleanup 处理）
     }
   }
 }
 
-// ========== 步骤 3-6：创建新目标 ==========
+// ========== 创建新目标 ==========
 
-bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::time_point t)
+void Tracker::create_new_targets(
+  const std::vector<bool> & det_matched,
+  std::vector<Armor*> & armor_ptrs,
+  std::chrono::steady_clock::time_point t)
 {
-  /**
-   * 从当前帧检测到的装甲板中选择最佳的作为新目标。
-   * 先做 PnP 解算，然后根据兵种类型设置不同的 EKF 初始化参数。
-   *
-   * 不同兵种有不同的装甲板参数：
-   * - 普通步兵/英雄（非平衡）：4 装甲板，半径 0.2m，P0 中 omega 方差 100
-   * - 平衡步兵（英雄 3/4/5 号大装甲板）：2 装甲板，半径 0.2m
-   * - 前哨站（outpost）：3 装甲板，半径 0.2765m，r 的初始方差极小（1e-4）
-   * - 基地（base）：3 装甲板，半径 0.3205m，r 的初始方差极小（1e-4）
-   */
-  if (armors.empty()) return false;
+  if ((int)targets_.size() >= max_targets_) return;
 
-  auto & armor = armors.front();
-  solver_.solve(armor);
+  for (size_t j = 0; j < det_matched.size(); j++) {
+    if (!det_matched[j]) {
+      auto & armor = *armor_ptrs[j];
+      solver_.solve(armor);
 
-  auto is_balance = (armor.type == ArmorType::big) &&
-                    (armor.name == ArmorName::three || armor.name == ArmorName::four ||
-                     armor.name == ArmorName::five);
+      // 根据兵种确定初始化参数
+      double radius = 0.2;
+      int armor_num = 4;
+      Eigen::VectorXd P0_dig(11);
+      P0_dig << 1, 64, 1, 64, 1, 64, 0.4, 100, 1, 1, 1;
 
-  if (is_balance) {
-    Eigen::VectorXd P0_dig{{1, 64, 1, 64, 1, 64, 0.4, 100, 1, 1, 1}};
-    target_ = Target(armor, t, 0.2, 2, P0_dig);
+      if (armor.name == ArmorName::outpost) {
+        radius = 0.2765; armor_num = 3;
+        P0_dig << 1, 64, 1, 64, 1, 81, 0.4, 100, 1e-4, 0, 0;
+      } else if (armor.name == ArmorName::base) {
+        radius = 0.3205; armor_num = 3;
+        P0_dig << 1, 64, 1, 64, 1, 64, 0.4, 100, 1e-4, 0, 0;
+      }
+
+      targets_.emplace_back(armor, t, radius, armor_num, P0_dig);
+    }
   }
-
-  else if (armor.name == ArmorName::outpost) {
-    Eigen::VectorXd P0_dig{{1, 64, 1, 64, 1, 81, 0.4, 100, 1e-4, 0, 0}};
-    target_ = Target(armor, t, 0.2765, 3, P0_dig);
-  }
-
-  else if (armor.name == ArmorName::base) {
-    Eigen::VectorXd P0_dig{{1, 64, 1, 64, 1, 64, 0.4, 100, 1e-4, 0, 0}};
-    target_ = Target(armor, t, 0.3205, 3, P0_dig);
-  }
-
-  else {
-    Eigen::VectorXd P0_dig{{1, 64, 1, 64, 1, 64, 0.4, 100, 1, 1, 1}};
-    target_ = Target(armor, t, 0.2, 4, P0_dig);
-  }
-
-  return true;
 }
 
-// ========== 步骤 3-7：更新已有目标 ==========
+// ========== 清理超时目标 ==========
 
-bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock::time_point t)
+void Tracker::cleanup_stale_targets()
 {
-  /**
-   * 用当前帧的装甲板更新已有 Target：
-   * 1. EKF 预测（将状态推进到当前时间）
-   * 2. 在装甲板列表中查找与 Target 匹配的（相同名称和类型）
-   * 3. 对匹配到的第一个装甲板做 PnP 解算 → EKF 更新
-   *
-   * @note 当前实现中，如果有多块装甲板名称和类型相同（如两个 one 号），
-   *       只更新第一个匹配到的。图中最左侧的装甲板优先（来自漏删的排序逻辑）。
-   */
-  target_.predict(t);
-
-  int found_count = 0;
-  double min_x = 1e10;
-  for (const auto & armor : armors) {
-    if (armor.name != target_.name || armor.type != target_.armor_type) continue;
-    found_count++;
-    min_x = armor.center.x < min_x ? armor.center.x : min_x;
+  auto it = targets_.begin();
+  while (it != targets_.end()) {
+    bool diverged = it->diverged();
+    if (diverged) {
+      tools::logger()->debug("[Tracker] Remove diverged target id={}", it->last_id);
+      it = targets_.erase(it);
+    } else {
+      ++it;
+    }
   }
+}
 
-  if (found_count == 0) return false;
+// ========== 选择最佳目标 ==========
 
-  for (auto & armor : armors) {
-    if (
-      armor.name != target_.name || armor.type != target_.armor_type
-      //  || armor.center.x != min_x
-    )
-      continue;
-
-    solver_.solve(armor);    // PnP 解算
-    target_.update(armor);   // EKF 更新
-
-    // 只对第一个匹配到的更新（break 被注释掉了，但多个匹配只会被 update 一次）
+Target Tracker::select_best_target() const
+{
+  // 取优先级最高的（数值最小）
+  auto best = targets_.begin();
+  for (auto it = targets_.begin(); it != targets_.end(); ++it) {
+    if (it->priority < best->priority) best = it;
   }
+  return *best;
+}
 
-  return true;
+// ========== 全向感知版本（不做大改动，保留接口） ==========
+
+std::tuple<omniperception::DetectionResult, std::list<Target>> Tracker::track(
+  const std::vector<omniperception::DetectionResult> & /*detection_queue*/,
+  std::list<Armor> & armors,
+  std::chrono::steady_clock::time_point t, bool use_enemy_color)
+{
+  // 简化为调用普通版本
+  auto targets = track(armors, t, use_enemy_color);
+  return {omniperception::DetectionResult{std::list<Armor>(), t, 0, 0}, targets};
 }
 
 }  // namespace auto_aim

@@ -187,6 +187,17 @@ private:
    * @return 4×11 雅可比矩阵
    */
   Eigen::MatrixXd h_jacobian(const Eigen::VectorXd & x, int id) const;
+
+  /**
+   * @brief 自适应过程噪声调节（Innovation-based Adaptive Estimation）
+   * @param[in] ekf EKF 实例（用于读取 NIS 统计量）
+   * @param[in/out] v1 加速度方差，会被缩放
+   * @param[in/out] v2 角加速度方差，会被缩放
+   * @details 当 recent_nis_failures 比率 > 0.3 时放大 Q（更快跟踪机动），
+   *          比率 < 0.1 时保持基准。v2 的调节幅度是 v1 的 2 倍。
+   */
+  void adaptive_Q_scale(
+    const tools::ExtendedKalmanFilter & ekf, double & v1, double & v2) const;
 };
 
 }  // namespace auto_aim

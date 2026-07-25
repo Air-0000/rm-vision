@@ -166,17 +166,15 @@ void Target::predict(double dt)
   // Piecewise White Noise Model 的 Q 矩阵系数
   double v1, v2;
   if (name == ArmorName::outpost) {
-    // 前哨站是固定建筑，运动范围极小，噪声方差小
-    v1 = 10;    // 加速度方差（位置维度）
-    v2 = 0.1;   // 角加速度方差（角度维度）
+    v1 = 10;    v2 = 0.1;
   } else {
-    // 普通机器人（步兵/英雄/哨兵）运动范围大，噪声方差大
-    v1 = 100;   // 加速度方差（位置维度）
-    v2 = 400;   // 角加速度方差（角度维度，小陀螺可能高速旋转）
+    v1 = 100;   v2 = 400;
   }
 
-  // ---- 自适应 Q 调节 ----
-  // 根据 NIS 统计量动态调整 v1/v2，机动时更快跟踪，平稳时更平滑
+  // ---- Adaptive Q scaling based on NIS innovation statistics ----
+  // Increases Q when filter consistently under-estimates uncertainty,
+  // enabling faster convergence during target maneuvers (sudden spin-up,
+  // acceleration, direction change).
   adaptive_Q_scale(ekf_, v1, v2);
 
   auto a = dt * dt * dt * dt / 4;  // dt^4/4
@@ -417,7 +415,47 @@ std::vector<Eigen::Vector4d> Target::armor_xyza_list() const
   return _armor_xyza_list;
 }
 
-// ========== 步骤 3-7：EKF 状态检查 ==========
+// ========== 步骤 3-7：自适应 Q 调节（IAE） ==========
+
+void Target::adaptive_Q_scale(
+  const tools::ExtendedKalmanFilter & ekf, double & v1, double & v2) const
+{
+  /**
+   * Innovation-based Adaptive Estimation (IAE).
+   *
+   * Monitors the NIS (Normalized Innovation Squared) failure rate over a
+   * sliding window.  When the failure rate is high the model is mis-matched
+   * (target is maneuvering), so we inflate Q to trust measurements more.
+   *
+   *   fail_rate = recent_failures / window_size
+   *   fail_rate > 0.30  →  scale_up   (multiply v1×1.5, v2×3.0)
+   *   fail_rate > 0.15  →  moderate   (multiply v1×1.2, v2×1.5)
+   *   otherwise         →  baseline   (as configured)
+   *
+   * v2 (angular acceleration) gets a larger multiplier than v1 because
+   * spin-rate changes are typically much faster than translation changes
+   * in a RoboMaster 1v1 (sudden start/stop of small-gyro rotation).
+   */
+  size_t n_fail = std::accumulate(
+    ekf.recent_nis_failures.begin(), ekf.recent_nis_failures.end(), 0);
+  double fail_rate =
+    ekf.recent_nis_failures.empty()
+      ? 0.0
+      : static_cast<double>(n_fail) / ekf.recent_nis_failures.size();
+
+  if (fail_rate > 0.30) {
+    v1 *= 1.5;
+    v2 *= 3.0;
+    // tools::logger()->debug("[AdaptiveQ] fail_rate={:.2f} v1={:.1f} v2={:.1f}",
+    //                        fail_rate, v1, v2);
+  } else if (fail_rate > 0.15) {
+    v1 *= 1.2;
+    v2 *= 1.5;
+  }
+  // else: keep configured baseline
+}
+
+// ========== 步骤 3-8：EKF 状态检查 ==========
 
 bool Target::diverged() const
 {

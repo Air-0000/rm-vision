@@ -1,3 +1,10 @@
+/**
+ * @file camera.cpp
+ * @brief 相机工厂类实现
+ * @details 根据 camera_name 选择并实例化对应的相机驱动。
+ *          当前支持：hikrobot（海康机器人）、mindvision（迈德威视）。
+ */
+
 #include "camera.hpp"
 
 #include <stdexcept>
@@ -8,6 +15,7 @@
 
 namespace io
 {
+
 Camera::Camera(const std::string & config_path)
 {
   auto yaml = tools::load(config_path);

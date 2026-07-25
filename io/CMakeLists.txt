@@ -10,10 +10,15 @@ add_library(io STATIC
     mindvision/mindvision.cpp  
     usbcamera/usbcamera.cpp  
     camera.cpp
-    cboard.cpp
     dm_imu/dm_imu.cpp
     gimbal/gimbal.cpp
 )
+
+# cboard.cpp 使用 linux/can.h → 仅 CAN 模式编译
+if(NOT USE_SERIAL)
+    target_sources(io PRIVATE cboard.cpp)
+    target_include_directories(io PUBLIC ${PROJECT_SOURCE_DIR})  # 让 cboard_serial.hpp 可被引用
+endif()
 
 # hikrobot
 target_include_directories(io PUBLIC hikrobot/include)
