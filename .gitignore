@@ -13,3 +13,8 @@ testvideos/
 watchdog.sh
 records_24/
 records_25/
+*.engine
+assets/*.engine
+__pycache__/
+*.pyc
+.DS_Store

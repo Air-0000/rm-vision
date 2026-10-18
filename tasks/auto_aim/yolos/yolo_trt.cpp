@@ -1,4 +1,11 @@
+/**
+ * @file yolo_trt.cpp
+ * @brief TensorRT YOLO 推理后端实现
+ * @details 实现 CUDA 内存管理、预处理、推理、后处理的完整流程。
+ */
 #include "yolo_trt.hpp"
+
+#include <opencv2/dnn.hpp>
 
 #include <fmt/core.h>
 #include <yaml-cpp/yaml.h>
@@ -66,17 +73,46 @@ static std::vector<char> load_engine_file(const std::string & path)
 }
 
 // ---------------------------------------------------------------------------
+//  Helper: 由 4 个装甲板角点估颜色（灯条区域 B/R 比值）
+// ---------------------------------------------------------------------------
+// 9 类方案不含颜色，颜色由灯条 RGB 单独判定（与官方 YOLOV5 路径一致）。
+// 左灯条 = 左上↔左下 (pts[0],pts[3])，右灯条 = 右上↔右下 (pts[1],pts[2])。
+// 注意：tracker 会按 enemy_color 过滤 (a.color != enemy_color_ 直接丢弃)，
+// 因此模糊时必须退化成 red/blue 二选一，绝不能返回 extinguish，否则目标被删光。
+static Color estimate_armor_color(
+  const cv::Mat & img, const std::vector<cv::Point2f> & pts, double thresh = 1.5)
+{
+  auto lightbar_mean = [&](cv::Point2f a, cv::Point2f b) -> cv::Scalar {
+    cv::Point2f c = (a + b) * 0.5f;
+    cv::Rect r(int(c.x) - 2, int(c.y) - 6, 4, 12);
+    r &= cv::Rect(0, 0, img.cols, img.rows);
+    if (r.empty()) return cv::Scalar(0, 0, 0);
+    return cv::mean(img(r));
+  };
+  cv::Scalar l = lightbar_mean(pts[0], pts[3]);   // 左灯条
+  cv::Scalar r = lightbar_mean(pts[1], pts[2]);   // 右灯条
+  double B = (l[0] + r[0]) * 0.5;
+  double R = (l[2] + r[2]) * 0.5;
+  if (B > R * thresh) return Color::blue;
+  if (R > B * thresh) return Color::red;
+  // 模糊：退化为红蓝二选一（保证 tracker 不丢目标；仅影响优先级，不影响几何）
+  return (R >= B) ? Color::red : Color::blue;
+}
+
+// ---------------------------------------------------------------------------
 //  YOLO_TRT
 // ---------------------------------------------------------------------------
 YOLO_TRT::YOLO_TRT(const std::string & config_path, bool debug)
-: debug_(debug), detector_(config_path, false)
+: debug_(debug)
 {
   auto yaml = YAML::LoadFile(config_path);
 
-  engine_path_     = yaml["yolo_trt_engine_path"].as<std::string>("assets/best2-sim.engine");
+  engine_path_     = yaml["yolo_trt_engine_path"].as<std::string>("assets/armor_pose_best.engine");
   device_          = yaml["device"].as<std::string>("GPU");
-  binary_threshold_ = yaml["threshold"].as<double>(150);
+  binary_threshold_ = yaml["threshold"].as<double>(150);  // 用于 refine_armor_corners() 的二值化阈值
   min_confidence_  = yaml["min_confidence"].as<double>(0.8);
+  score_threshold_ = min_confidence_;   // 让配置项 min_confidence 真正控制检测阈值
+  color_filter_thresh_ = yaml["color_filter_thresh"].as<double>(1.5);  // 灯条颜色判定阈值
   use_roi_         = yaml["use_roi"].as<bool>(false);
   use_traditional_ = yaml["use_traditional"].as<bool>(true);
 
@@ -136,7 +172,7 @@ YOLO_TRT::YOLO_TRT(const std::string & config_path, bool debug)
 YOLO_TRT::~YOLO_TRT() = default;  // unique_ptr handles cleanup
 
 // ---------------------------------------------------------------------------
-//  Preprocess: letterbox → NCHW float32 RG B (not RGB — model was trained BGR)
+//  Preprocess: letterbox → NCHW float32 RGB (not BGR — model was trained BGR)
 // ---------------------------------------------------------------------------
 void YOLO_TRT::preprocess(const cv::Mat & bgr_img, float * gpu_input)
 {
@@ -234,227 +270,107 @@ std::list<Armor> YOLO_TRT::postprocess(
 }
 
 // ---------------------------------------------------------------------------
-//  parse  — identical logic to YOLOV5::parse (output layout is the same)
+//  parse  — YOLO11-Pose 解码 (ultralytics 导出, 无 NMS 烘焙)
 // ---------------------------------------------------------------------------
+// engine 输出张量: [1, 25, 8400]  (channels-first, 即 NCHW)
+//   - 8400 = 80*80(P3) + 40*40(P4) + 20*20(P5) 三尺度 anchor 拼接
+//   - 每 anchor 25 维, 通道顺序固定:
+//       [0..3 ]  bbox: cx, cy, w, h        (640 空间像素, DFL+stride 已解码)
+//       [4..12]  9 类分数 (one~five/sentry/outpost/base/not_armor, sigmoid 已烤, 0~1)
+//       [13..24] 4 个关键点 × (x, y, vis)
+//                 kpt0=左上(TL), kpt1=右上(TR), kpt2=右下(BR), kpt3=左下(BL)  ← A 序
+//                 x,y 为 640 空间像素; vis 为 sigmoid 0~1
+//   坐标还原: 原图像素 = 640空间坐标 / scale  (scale = letterbox 缩放比, 见 preprocess)
+//   内存布局: channels-first → 第 c 通道第 r 个 anchor 的索引 = c * num_anchors + r
 std::list<Armor> YOLO_TRT::parse(
   double scale, float * cpu_output, const cv::Mat & bgr_img, int frame_count)
 {
-  // Output shape: [1, channels, 8400] → channels=22
-  //   layout per detection:
-  //     0-1 : center x,y (pre-sigmoid raw)
-  //     2-3 : pt2 x,y
-  //     4-5 : pt3 x,y
-  //     6-7 : pt4 x,y
-  //     8   : objectness (pre-sigmoid)
-  //     9-12: color scores (4)
-  //    13-21: number scores (9)
-  const int num_detections = 8400;
-  const int num_channels   = 22;  // 4 + 1 + 8 + 4 + 9 — but actually from model it's 15
-  // Wait — the ONNX model best2-sim.onnx has output [1, 15, 8400], not 22.
-  // Let's check: YOLOV5 code uses cols 0-7 for corners, col 8 for score, cols 9-12 for color, cols 13-21 for number = 22.
-  // But the model has 15 channels. The actual layout depends on the training setup.
-  // We'll use the same indices as YOLOV5::parse since the output format matches.
-  // If the model has 15 channels: 0-3=corners(4pts=8vals)? or 0-1=center,2-5=4cornerpts?
-  // Looking at YOLOV5 code more carefully:
-  //   col 0,1 = center x,y
-  //   col 2,3 = pt2
-  //   col 4,5 = pt3
-  //   col 6,7 = pt4
-  //   col 8 = objectness
-  //   col 9-12 = color (4)
-  //   col 13-21 = number (9)
-  // Total = 22. But model is 15 channels. Hmm.
-  // For the ONNX model best2-sim.onnx (15 channels), the layout is different.
-  // Let's use the same sigmoid-based parsing but assume a different channel layout.
-  // The 15-channel layout from best2-sim is likely:
-  //   0-3: bbox(cx,cy,w,h) raw
-  //   4: objectness
-  //   5-14: class scores (likely [color_red,color_blue,...] + number_ids)
-  // Since we're matching the YOLOV5 interface, let me re-use its logic.
-
-  // For now, use the exact same row-based parsing as YOLOV5::parse.
-  // We reinterpret the flat float array as a 2D matrix [8400, channels].
-  // Since we don't know the exact number of channels at compile time,
-  // we use the model's actual channel count.
-
-  // Actually, let's be pragmatic: the best2-sim.onnx has 15 channels.
-  // The YOLOV5 code assumes 22 channels for its yolov5.xml model.
-  // These are DIFFERENT models. We need the channel count from the engine.
   auto out_dims = ctx_->engine->getBindingDimensions(ctx_->output_idx);
-  int channels  = out_dims.nbDims >= 2 ? out_dims.d[1] : 15;
+  const int channels    = out_dims.nbDims >= 2 ? out_dims.d[1] : 25;
+  const int num_anchors = out_dims.nbDims >= 3 ? out_dims.d[2] : 8400;
 
-  std::vector<int> color_ids, num_ids;
+  if (channels != 25) {
+    tools::logger()->error(
+      "[YOLO_TRT] parse() expects 25 channels (YOLO11-Pose), got {}. "
+      "Engine 必须用 armor_pose_best.onnx 构建(无 NMS 烘焙).",
+      channels);
+    return {};
+  }
+
+  std::vector<int> class_ids;
   std::vector<float> confidences;
   std::vector<cv::Rect> boxes;
   std::vector<std::vector<cv::Point2f>> armors_key_points;
 
-  auto sigmoid = [](double x) -> double {
-    return x > 0 ? 1.0 / (1.0 + std::exp(-x)) : std::exp(x) / (1.0 + std::exp(x));
-  };
+  const int kNumClass = 9;
+  const int kBoxCh    = 4;   // cx,cy,w,h
+  const int kClsCh    = 9;   // 9 类
+  const int kKptCh    = 12;  // 4 角 × (x,y,vis)
+  const int kKptOff   = kBoxCh + kClsCh;  // 13
 
-  for (int r = 0; r < num_detections; ++r)
+  for (int r = 0; r < num_anchors; ++r)
   {
-    float * row = cpu_output + r * channels;
+    // ---- bbox (640 空间) ----
+    const float cx = cpu_output[0 * num_anchors + r];
+    const float cy = cpu_output[1 * num_anchors + r];
+    const float w  = cpu_output[2 * num_anchors + r];
+    const float h  = cpu_output[3 * num_anchors + r];
 
-    // Objectness score (channel 4 for standard YOLOv5)
-    double obj_score = sigmoid(row[4]);
-    if (obj_score < score_threshold_) continue;
-
-    // Decode bbox center (cx,cy from channels 0,1)
-    float cx = row[0];
-    float cy = row[1];
-    float w  = row[2];
-    float h  = row[3];
-
-    // Corner points — map from the 4-point representation
-    // best2-sim output: pt1(cx,cy), pt2, pt3, pt4 encoded differently
-    // We reconstruct corner points from the raw values
-    // The model outputs 4 corner points (8 values), but we only have 8 raw values from col 0-7.
-    // Columns 0,1 = center; 2,3 = w,h → total 4.
-    // But wait, the model has 4+1+10=15 channels.
-    // Let's assume columns 0-3 are bbox (cx,cy,w,h), not 4 corner points.
-    // Then columns 5-8 are 4 corner point offsets? This doesn't match.
-
-    // Actually, looking at the YOLOV5 parse code again:
-    // It reads row[0,1] as center, then row[2,3], row[4,5], row[6,7] as 3 corner pts.
-    // This means the 4th corner (top-left) is implied.
-    // With 15 channels: 0-7 = 4pts×2, 8=obj, 9-12=color(4), 13-14=num(2)?
-    // That gives 15 = 8+1+4+2... but there are 9 number classes.
-    // Hmm, the YOLOV5 code expects 22 channels. best2-sim has 15.
-    // They are different model formats.
-
-    // For best2-sim with 15 channels, a common layout is:
-    //   0-7 : 4 corner points (x1,y1, x2,y2, x3,y3, x4,y4)
-    //   8   : objectness
-    //   9-14: class scores (6 classes — the 6 armor number classes used in training)
-    // Let's handle this generically based on channel count.
-
-    if (channels == 15)
-    {
-      // best2-sim layout: 4 corner pts (8 vals) + obj(1) + class(6 or more)
-      std::vector<cv::Point2f> kpts;
-      kpts.emplace_back(row[0] / scale, row[1] / scale);
-      kpts.emplace_back(row[6] / scale, row[7] / scale);
-      kpts.emplace_back(row[4] / scale, row[5] / scale);
-      kpts.emplace_back(row[2] / scale, row[3] / scale);
-
-      float min_x = kpts[0].x, max_x = kpts[0].x;
-      float min_y = kpts[0].y, max_y = kpts[0].y;
-      for (int i = 1; i < 4; ++i)
-      {
-        min_x = std::min(min_x, kpts[i].x);
-        max_x = std::max(max_x, kpts[i].x);
-        min_y = std::min(min_y, kpts[i].y);
-        max_y = std::max(max_y, kpts[i].y);
-      }
-
-      // Class scores: assume[0-1]=color, [2-?]=num_id
-      // For 6 class channels: [0]=red, [1]=blue, [2-6]=number_ids 0-4
-      // For 10 class channels: [0-3]=color, [4-9]=number
-      // We don't know the exact class mapping. Use max score index.
-      int class_start = 9;
-      int class_end   = channels;
-      if (class_end - class_start >= 6)
-      {
-        cv::Mat cls_scores(1, class_end - class_start, CV_32F, row + class_start);
-        cv::Point max_loc;
-        cv::minMaxLoc(cls_scores, nullptr, nullptr, nullptr, &max_loc);
-        int class_id = max_loc.x;
-
-        // Heuristic: first 2-4 channels = color, rest = number
-        int color_id, num_id;
-        if (class_end - class_start >= 4)
-        {
-          color_id = class_id < 2 ? class_id : (class_id < 4 ? class_id - 2 : 0);
-          // Actually let's just use max of first 2 for color
-          cv::Mat color_scores(1, std::min(4, class_end - class_start), CV_32F, row + class_start);
-          cv::Point color_loc;
-          cv::minMaxLoc(color_scores, nullptr, nullptr, nullptr, &color_loc);
-          color_id = color_loc.x;
-        }
-        else
-        {
-          color_id = 0;
-        }
-
-        // Number id from remaining channels
-        int num_start = class_start + std::min(4, class_end - class_start);
-        if (num_start < class_end)
-        {
-          cv::Mat num_scores(1, class_end - num_start, CV_32F, row + num_start);
-          cv::Point num_loc;
-          cv::minMaxLoc(num_scores, nullptr, nullptr, nullptr, &num_loc);
-          num_id = num_loc.x;
-        }
-        else
-        {
-          num_id = 0;
-        }
-
-        color_ids.push_back(color_id);
-        num_ids.push_back(num_id);
-        boxes.emplace_back(
-          int(min_x), int(min_y), int(max_x - min_x), int(max_y - min_y));
-        confidences.push_back(float(obj_score));
-        armors_key_points.push_back(kpts);
-      }
+    // ---- 类别: 取 9 类中最大分数 (sigmoid 已烤, 直接比较) ----
+    int   best_cls   = 0;
+    float best_score = cpu_output[(kBoxCh + 0) * num_anchors + r];
+    for (int i = 1; i < kNumClass; ++i) {
+      float s = cpu_output[(kBoxCh + i) * num_anchors + r];
+      if (s > best_score) { best_score = s; best_cls = i; }
     }
-    else
-    {
-      // Fallback: try YOLOV5-style 22-channel parsing
-      std::vector<cv::Point2f> kpts;
-      kpts.emplace_back(row[0] / scale, row[1] / scale);
-      kpts.emplace_back(row[6] / scale, row[7] / scale);
-      kpts.emplace_back(row[4] / scale, row[5] / scale);
-      kpts.emplace_back(row[2] / scale, row[3] / scale);
 
-      float min_x = kpts[0].x, max_x = kpts[0].x;
-      float min_y = kpts[0].y, max_y = kpts[0].y;
-      for (int i = 1; i < 4; ++i)
-      {
-        min_x = std::min(min_x, kpts[i].x);
-        max_x = std::max(max_x, kpts[i].x);
-        min_y = std::min(min_y, kpts[i].y);
-        max_y = std::max(max_y, kpts[i].y);
-      }
+    if (best_score < score_threshold_) continue;
 
-      cv::Mat color_scores(1, 4, CV_32F, row + 9);
-      cv::Mat num_scores(1, 9, CV_32F, row + 13);
-      cv::Point color_loc, num_loc;
-      cv::minMaxLoc(color_scores, nullptr, nullptr, nullptr, &color_loc);
-      cv::minMaxLoc(num_scores, nullptr, nullptr, nullptr, &num_loc);
-
-      color_ids.push_back(color_loc.x);
-      num_ids.push_back(num_loc.x);
-      boxes.emplace_back(
-        int(min_x), int(min_y), int(max_x - min_x), int(max_y - min_y));
-      confidences.push_back(float(obj_score));
-      armors_key_points.push_back(kpts);
+    // ---- 关键点 (A 序 TL,TR,BR,BL; 640 空间) ----
+    std::vector<cv::Point2f> kpts(4);
+    for (int k = 0; k < 4; ++k) {
+      float kx = cpu_output[(kKptOff + k * 3 + 0) * num_anchors + r];
+      float ky = cpu_output[(kKptOff + k * 3 + 1) * num_anchors + r];
+      // vis = cpu_output[(kKptOff + k*3 + 2) * num_anchors + r];  // 被遮挡角点, 可选过滤
+      kpts[k] = cv::Point2f(kx / float(scale), ky / float(scale));
     }
+
+    // ---- 2D 框 (轴对齐外接矩形, 原图像素) ----
+    int x  = int((cx - w * 0.5f) / scale);
+    int y  = int((cy - h * 0.5f) / scale);
+    int bw = int(w / scale);
+    int bh = int(h / scale);
+
+    class_ids.push_back(best_cls);
+    confidences.push_back(best_score);
+    boxes.emplace_back(x, y, bw, bh);
+    armors_key_points.push_back(kpts);
   }
 
-  // NMS
+  // NMS (engine 未烘焙 NMS, 这里自己做)
   std::vector<int> indices;
   cv::dnn::NMSBoxes(boxes, confidences, score_threshold_, nms_threshold_, indices);
 
   std::list<Armor> armors;
-  for (int i : indices)
-  {
+  for (int i : indices) {
     if (use_roi_)
       armors.emplace_back(
-        color_ids[i], num_ids[i], confidences[i], boxes[i], armors_key_points[i], offset_);
+        class_ids[i], confidences[i], boxes[i], armors_key_points[i], offset_);
     else
       armors.emplace_back(
-        color_ids[i], num_ids[i], confidences[i], boxes[i], armors_key_points[i]);
+        class_ids[i], confidences[i], boxes[i], armors_key_points[i]);
+    // 颜色在 Armor 构造(含 ROI offset)之后估: 此时 points 已是原图像素坐标,
+    // 与 bgr_img(原图) 一致; use_roi_ 时也不会错位。
+    armors.back().color = estimate_armor_color(bgr_img, armors.back().points, color_filter_thresh_);
   }
 
-  // Name + type filtering + traditional corner refinement
+  // Name + type 过滤 + 传统角点精修
   tmp_img_ = bgr_img;
   for (auto it = armors.begin(); it != armors.end();)
   {
     if (!check_name(*it)) { it = armors.erase(it); continue; }
     if (!check_type(*it)) { it = armors.erase(it); continue; }
-    if (use_traditional_) detector_.detect(*it, bgr_img);
+    if (use_traditional_) refine_armor_corners(*it, bgr_img, binary_threshold_);
     it->center_norm = get_center_norm(bgr_img, it->center);
     ++it;
   }

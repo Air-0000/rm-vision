@@ -16,28 +16,41 @@
 
 #include <yaml-cpp/yaml.h>
 
+#ifdef USE_TENSORRT
 #include "yolos/yolo_trt.hpp"
+#endif
 
 namespace auto_aim
 {
 YOLO::YOLO(const std::string & config_path, bool debug)
 {
+#ifdef USE_TENSORRT
   auto yaml = YAML::LoadFile(config_path);
   auto yolo_name = yaml["yolo_name"].as<std::string>();
 
   // 所有 yolo_name 值统一映射到 YOLO_TRT（TensorRT 后端）
   yolo_ = std::make_unique<YOLO_TRT>(config_path, debug);
+#else
+  (void)config_path;
+  (void)debug;
+#endif
 }
 
 std::list<Armor> YOLO::detect(const cv::Mat & img, int frame_count)
 {
-  return yolo_->detect(img, frame_count);
+  if (yolo_) {
+    return yolo_->detect(img, frame_count);
+  }
+  return {};
 }
 
 std::list<Armor> YOLO::postprocess(
   double scale, cv::Mat & output, const cv::Mat & bgr_img, int frame_count)
 {
-  return yolo_->postprocess(scale, output, bgr_img, frame_count);
+  if (yolo_) {
+    return yolo_->postprocess(scale, output, bgr_img, frame_count);
+  }
+  return {};
 }
 
 }  // namespace auto_aim

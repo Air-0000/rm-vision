@@ -39,9 +39,11 @@ add_subdirectory(tasks/omniperception)
 
 ####################src###################
 add_executable(standard src/standard.cpp)
+add_executable(standard_jetson src/main.cpp)
 add_executable(uav_debug src/uav_debug.cpp)
 
 target_link_libraries(standard ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim tools io)
+target_link_libraries(standard_jetson ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim tools io)
 target_link_libraries(uav_debug ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim tools io)
 
 ##################calibration################
@@ -96,6 +98,9 @@ target_link_libraries(planner_test ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim too
 
 add_executable(planner_test_offline tests/planner_test_offline.cpp)
 target_link_libraries(planner_test_offline ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim tools io)
+
+add_executable(explicit_planner_benchmark tests/explicit_planner_benchmark.cpp)
+target_link_libraries(explicit_planner_benchmark Eigen3::Eigen)
 
 # 检查 ROS 环境
 find_package(ament_cmake QUIET)

@@ -8,23 +8,26 @@
 #include <memory>
 
 #include "tasks/auto_aim/armor.hpp"
-#include "tasks/auto_aim/detector.hpp"
+#include "tasks/auto_aim/refine_armor.hpp"
 #include "tasks/auto_aim/yolo.hpp"
 
 namespace auto_aim
 {
 
 /**
- * @brief TensorRT YOLO inference backend.
+ * @brief TensorRT YOLO11-Pose 推理后端。
  *
- * Loads a TensorRT engine (.engine / .plan) built from best2-sim.onnx.
- * Supports FP16/INT8 quantization. Falls back to CPU if CUDA is unavailable.
+ * 加载由 YOLO11-Pose ONNX 构建的 TensorRT engine（.engine）。
+ * 输入固定 [1,3,640,640]，输出 [1,25,8400]
+ * （4 bbox + 9 类分数 + 4 关键点×(x,y,vis)）。
+ * 支持 FP16 量化（INT8 需 PTQ 校准）。必须在具备 CUDA 的机器上运行，
+ * engine 与 GPU 架构绑定，须在目标机（Jetson Orin NX）本机构建。
  *
  * Usage:
- *   1. Convert ONNX to engine offline:
- *      trtexec --onnx=best2-sim.onnx --saveEngine=best2-sim.engine --fp16
- *   2. Set yolo_name: "yolov5_trt" in config
- *   3. Set yolo_trt_engine_path: "assets/best2-sim.engine"
+ *   1. 在 Jetson 本机将 ONNX 构建为 engine：
+ *      trtexec --onnx=assets/armor_pose_best.onnx --saveEngine=assets/armor_pose_best.engine --fp16
+ *   2. 配置 yolo_name: "yolo11_trt"
+ *   3. 配置 yolo_trt_engine_path: "assets/armor_pose_best.engine"
  */
 class YOLO_TRT : public YOLOBase
 {
@@ -43,18 +46,17 @@ private:
   std::string save_path_;
   bool debug_, use_roi_, use_traditional_;
   double min_confidence_, binary_threshold_;
+  double color_filter_thresh_ = 1.5;   ///< 灯条颜色判定阈值（B>R*thresh→蓝，R>B*thresh→红），越小越严格
 
   const int input_h_ = 640;
   const int input_w_ = 640;
-  const int class_num_ = 13;       // 4 color + 9 number (matches yolo11 output)
+  const int class_num_ = 9;        // YOLO11-Pose 9 类 (one~five/sentry/outpost/base/not_armor)
   const float nms_threshold_ = 0.3f;
-  const float score_threshold_ = 0.7f;
+  double score_threshold_;   ///< 检测初筛 / NMS 阈值，构造时取自 min_confidence_
 
   cv::Rect roi_;
   cv::Point2f offset_;
   cv::Mat tmp_img_;
-
-  Detector detector_;
 
   // --- TensorRT internals (opaque pointer to hide nvinfer1 headers) ---
   struct TRTContext;

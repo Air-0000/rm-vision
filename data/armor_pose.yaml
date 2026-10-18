@@ -1,0 +1,40 @@
+# YOLO11-Pose 训练数据集配置模板
+# 用途：训练装甲板检测 + 4 个关键点（装甲板平面四角，供 PnP 解算）
+# 对应本项目 tasks/auto_aim YOLO11-Pose 模型
+# 更新：2026-07-29
+
+# ===== 路径 =====
+# 已转换好的训练集（XJTLU 13字段→B序→A序、14类→9类，跳过5字段纯检测标签）
+# 由 scripts/convert_dataset.py 生成，落点在 C:\dataest\rm_armor_pose
+path: C:/dataest/rm_armor_pose
+train: images/train
+val: images/val
+# test: images/test
+
+# ===== 关键点数（缺了训练直接报错）=====
+# [num_keypoints, dims]，每个关键点 (x, y, visibility)
+kpt_shape: [4, 3]
+
+# ===== 装甲板类别（9 类，与 tasks/auto_aim/armor.hpp 枚举对齐）=====
+# 颜色靠灯条判断，不在类里
+nc: 9
+names:
+  - one       # 0
+  - two       # 1
+  - three     # 2
+  - four      # 3
+  - five      # 4
+  - sentry    # 5
+  - outpost   # 6
+  - base      # 7
+  - not_armor # 8
+
+# ===== 4 个关键点顺序约定（已由代码锁死，必须严格遵守）=====
+# 顺序：kpt0=左上, kpt1=右上, kpt2=右下, kpt3=左下（顺时针，从左上起绕一圈）
+# 依据（已读源码确认，三方一致）：
+#   - solver.cpp: BIG/SMALL_ARMOR_POINTS 3D 点顺序 = 左上→右上→右下→左下
+#   - armor.hpp:  Armor::points 注释 = [0]=左上,[1]=右上,[2]=右下,[3]=左下
+#   - armor.cpp:  神经网络构造函数按 [0]↔[3] 取左竖边、[1]↔[2] 取右竖边
+# 因此训练标注必须按此顺序；公开集（如北科大 Reborn）常用 "左上→左下→右下→右上"，
+# 需用转换脚本把标签重排为本约定后再训练（否则 solvePnP 的 2D↔3D 对应错乱）。
+# 标注 txt 每行 = class cx cy w h  x0 y0 v0  x1 y1 v1  x2 y2 v2  x3 y3 v3
