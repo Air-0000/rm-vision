@@ -6,6 +6,10 @@
 [![C++](https://img.shields.io/badge/language-C%2B%2B17-blue.svg)](#32-编译构建)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
+> **项目来源**：本仓库基于 [同济大学 SuperPower 战队 sp_vision_25](https://github.com/TongjiSuperPower/sp_vision_25)（MIT License，Copyright (c) 2025 TongjiSuperPower）二次开发，并保留了原仓库的完整 git 历史。自瞄整体框架、“轨迹视角下的自瞄理论”与自瞄轨迹规划算法、第二节的赛场数据与演示素材均出自原战队，原版 README 见 [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md)。
+>
+> 本仓库在原版基础上新增：YOLO11-Pose 模型与 TensorRT 推理后端、显式五次多项式规划器及其 benchmark、RK4 空气阻力弹道求解器、基于 NIS 的 EKF 过程噪声自适应调节、Jetson Orin 部署与标定脚本。
+
 > 本仓库为 **RoboMaster 机器人全栈自瞄与视觉系统**的统一独立开源版本。
 > 融合了基于 **YOLO11-Pose** 的 3D 装甲板端到端关键点姿态估计、**自适应扩展卡尔曼滤波 (Adaptive EKF)**、**显式五次多项式平滑轨迹规划**、**四阶龙格-库塔 (RK4) 空气阻力弹道模型** 与 **Jetson Orin NX / STM32 C板** 工业级实机闭环部署。
 
@@ -31,7 +35,7 @@
 ## 一、核心算法亮点
 
 ### 1. 显式五次多项式平滑轨迹规划器 (Explicit Planner)
-针对移动小陀螺目标在装甲板切换时的轨迹跳变与阶跃加速度问题，我们提出了**“轨迹视角下的自瞄理论”**。
+针对移动小陀螺目标在装甲板切换时的轨迹跳变与阶跃加速度问题，同济大学 SuperPower 战队在 [sp_vision_25](https://github.com/TongjiSuperPower/sp_vision_25) 中提出了**“轨迹视角下的自瞄理论”**。
 
 传统方案依赖分段经验逻辑或隐式二次规划（如 TinyMPC）。我们在 `tasks/auto_aim/planner/explicit_planner.hpp` 中实现了**方案二：显式五次多项式轨迹规划器**：
 - **$C^2$ 连续平滑**：以装甲板切换时刻为基准，利用五次多项式连接平滑段与目标射击轨迹，保证位置、角速度与角加速度连续。
@@ -82,13 +86,15 @@ Avg Latency: 0.038 ms | P95: 0.071 ms | P99: 0.098 ms | Max Acceleration Violati
 
 ## 二、赛场实测与效果展示
 
+> 本节的效果图、视频与国赛数据均引自同济大学 SuperPower 战队原版 README，是原版算法在 25 赛季国赛的结果，不是本仓库改动后的实测。
+
 ### 1. 轨迹跟随效果
 搭载自瞄轨迹规划算法后，跟随单块装甲板时稳态角误差 $< 0.01\,\text{rad}$，小陀螺装甲板切换时具备自动提前减速与平滑衔接能力：
 
 ![轨迹跟随效果](https://github.com/user-attachments/assets/ac65ab13-bc2c-45c0-9c06-613442fc104d)
 
 ### 2. 赛场真实 MVP 数据
-在国赛赛场上，搭载本套算法的 3、4 号步兵最高命中率达到 **39.6%**（正常发挥不低于 30%）。在 2m 距离面对 300 血量目标，7 rad/s 旋转下击杀时间仅需 **约 8s**，14 rad/s 高速小陀螺下仅需 **约 10s**：
+在 25 赛季国赛赛场上，搭载同济 SuperPower 原版算法的 3、4 号步兵最高命中率达到 **39.6%**（正常发挥不低于 30%）。在 2m 距离面对 300 血量目标，7 rad/s 旋转下击杀时间仅需 **约 8s**，14 rad/s 高速小陀螺下仅需 **约 10s**：
 
 ![国赛MVP结算数据](https://github.com/user-attachments/assets/4e17085d-3bc8-422e-b0df-b0fbe6e4c934)
 
@@ -253,6 +259,8 @@ cmake --build build -j$(nproc)
 
 ## 六、参考文献与致谢
 
+本项目基于 **同济大学 SuperPower 战队** 开源的 [sp_vision_25](https://github.com/TongjiSuperPower/sp_vision_25)，感谢原战队全体成员（各提交作者见本仓库 git 历史）。
+
 [1] Alan Day.【RM2024赛季-识别模型】深圳大学-RobotPilots[EB/OL]. RoboMaster论坛. 2025.  
 [2] gaoxin.【RM2024-识别训练网络及推理代码开源】北京科技大学Reborn[EB/OL]. RoboMaster论坛. 2024.  
 [3] 方俊杰. Linear Modelled Top Detector[EB/OL]. GitHub. 2023.  
@@ -265,4 +273,4 @@ cmake --build build -j$(nproc)
 ---
 
 ## 开源许可
-本项目遵循 MIT License 许可开源。欢迎广大学子交流与二次开发！
+本项目遵循 MIT License 许可开源。原始代码版权归 TongjiSuperPower 所有（见 [LICENSE](LICENSE)），本仓库新增部分同样以 MIT License 发布。欢迎广大学子交流与二次开发！
